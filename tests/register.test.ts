@@ -16,7 +16,6 @@ const usage = (over: Partial<TurnUsage> = {}): TurnUsage => ({
   input_tokens: 2, output_tokens: 10, cache_read_input_tokens: 200000, cache_creation_input_tokens: 500, model: 'claude-fable-5-1', ...over,
 })
 
-// TurnCompleteInput is a union on `reason`; the tests only drive the answered arm.
 type AnsweredTurn = Exclude<TurnCompleteInput, { reason: 'refusal' }>
 let turns = 0
 const turn = (over: Partial<AnsweredTurn> = {}): TurnCompleteInput => ({
@@ -32,12 +31,9 @@ const themeChange = (value: string): ConfigSetInput => ({ key: 'theme', value, p
 
 type ForkAnswer = null | ModelForkResult | { read: number; write: number; out?: number; input?: number }
 
-// The world beneath the mod: its store, the engine's answers, and a fork that
-// replies from a script so each test decides what the cache looked like.
 function world(on: On, forkAnswers: ForkAnswer[], opts: { store?: Map<string, unknown>; commands?: string[]; live?: { tokens?: number }; sid?: string | (() => string); model?: string; bandText?: string; theme?: { value: string }; noColor?: boolean; denyTheme?: boolean; writtenTheme?: string; gate?: () => Promise<void>; steps?: TurnUsage[]; storeGate?: (op: 'get' | 'set' | 'delete', key: string) => Promise<void>; forkReplaysLastFinishedTurnAt?: () => number } = {}) {
   if (opts.store) {
     const store = opts.store
-    // A read takes its value first and is delivered after the gate, as a reply can arrive late.
     on('store.get', async ($, e) => { const value = store.get(e.key); await opts.storeGate?.('get', e.key); return { value } })
     on('store.set', async ($, e) => { await opts.storeGate?.('set', e.key); store.set(e.key, e.value); return { value: undefined } })
     on('store.delete', async ($, e) => { await opts.storeGate?.('delete', e.key); store.delete(e.key); return { value: undefined } })
@@ -98,7 +94,6 @@ function world(on: On, forkAnswers: ForkAnswer[], opts: { store?: Map<string, un
     forks.push(forks.length)
     if (opts.gate) await opts.gate()
     const a = requestsSinceFinishedTurn > 0 && forkAnswers.length === 0 ? replayOfFinishedTurns() : forkAnswers.shift()
-    // Older Claude Code releases returned null instead of a failure object.
     if (a === null || a === undefined) return { value: null as unknown as ModelForkResult }
     if ('isAnswered' in a) return { value: a }
     const value: ModelForkResult = { isAnswered: true, text: 'warm', usage: { input_tokens: a.input ?? 2, output_tokens: a.out ?? 1, cache_read_input_tokens: a.read, cache_creation_input_tokens: a.write } }
@@ -109,7 +104,6 @@ function world(on: On, forkAnswers: ForkAnswer[], opts: { store?: Map<string, un
 
 const warm: ForkAnswer = { read: 200000, write: 0 }
 const lapsedFinishedTurns: ForkAnswer = { read: 18517, write: 154503 }
-// A ping that finds nothing to fork leaves the window waiting, with a wake at the cold mark and no further fork.
 const nothing: ForkAnswer = { isAnswered: false, reason: 'nothing-to-fork' }
 const busy: ForkAnswer = { isAnswered: false, reason: 'api-error', status: 429, error: 'rate_limit', usage: usage() }
 
@@ -394,7 +388,6 @@ describe('keepwarm', () => {
     const w = world(on, [warm, warm], { store })
     await $.session.start(session)
     expect(store.get('deadline:S1')).toBe(START + 6 * HOUR)
-    // A turn five and a half hours in: a fixed window would end 30m later, before the first ping.
     await clock.advance(5 * HOUR + 30 * MIN)
     await $.turn.complete(turn())
     expect(store.get('deadline:S1')).toBe(START + 11 * HOUR + 30 * MIN)
@@ -495,7 +488,6 @@ describe('keepwarm', () => {
     await $.turn.complete(turn())
     await $.command.run(run('keepwarm', 'off'))
     await clock.advance(15 * 24 * HOUR)
-    // The test kit cannot raise classic.SessionStart, so the cold state comes from the turn above and a second start arms the switch over it.
     store.set('always', true)
     await $.session.start(session)
     expect(w.status.at(-1)).toBe('keepwarm 6h00m left · cold now, first ping 50m after the next turn')
@@ -836,7 +828,6 @@ describe('ping failures', () => {
 })
 
 describe('stale and late ping results', () => {
-  // The tsconfig loads no DOM or Node types; the runtime has a real setTimeout to let a released fork finish.
   const realTimer = globalThis as unknown as { setTimeout(fn: () => void, ms: number): unknown }
   const settle = () => new Promise<void>(r => { realTimer.setTimeout(r, 20) })
   const gated = () => {
@@ -909,7 +900,6 @@ describe('stale and late ping results', () => {
     await settle()
     expect(w.forks.length).toBe(1)
     expect(w.status.at(-1)).toBe('keepwarm 2h10m left · API busy, ping retry 1 of 3')
-    // The host slept through the retry's one-minute slot and wakes 30 seconds before the cache goes cold.
     now += 9.5 * 60 * 1000
     timers.at(-1)?.()
     await settle()
@@ -933,7 +923,6 @@ describe('price edge cases', () => {
     await $.session.start(session)
     await $.turn.complete(turn({ usage: usage({ model: 'claude-haiku-5-5', cache_read_input_tokens: 0, cache_creation_input_tokens: 99000 }) }))
     await clock.advance(2 * HOUR)
-    // Two requests summed: the 99k comeback write under 100k, then a step that crossed it.
     await $.turn.complete(turn({ usage: usage({ model: 'claude-haiku-5-5', cache_read_input_tokens: 0, cache_creation_input_tokens: 100500 }) }))
     expect((await $.command.run(run('cache-tax', ''))).text).toMatch(/session     1 cold write paid, \$0\.02/)
   })
@@ -965,7 +954,6 @@ describe('per-request pricing and window extension', () => {
     await clock.advance(2 * HOUR)
     await step($, 0)
     await step($, 1)
-    // 99,000 at $0.20 plus 60,000 at $1, against $0.16 for all at $1 or $0.03 for all at $0.20.
     await $.turn.complete(turn({ usage: haiku(99000, 159000) }))
     expect((await $.command.run(run('cache-tax', ''))).text).toMatch(/session     1 cold write paid, \$0\.08/)
   })
@@ -990,7 +978,6 @@ describe('per-request pricing and window extension', () => {
 
 describe('pings in flight', () => {
   const settle = () => new Promise<void>(r => { (globalThis as unknown as { setTimeout(fn: () => void, ms: number): unknown }).setTimeout(r, 20) })
-  // Holds the first fork until released; later forks answer at once.
   const holdFirst = (w: () => { forks: number[] }) => {
     let release = () => {}
     const gate = async () => { if (w().forks.length === 1) await new Promise<void>(r => { release = r }) }
@@ -1046,7 +1033,6 @@ describe('pings in flight', () => {
     h.release()
     await settle()
     expect(w.status.at(-1)).toMatch(/last ping read 200k/)
-    // The next ping counts from the ping's own read, not from the aborted turn.
     await clock.advance(49 * MIN)
     expect(w.forks.length).toBe(2)
   })
@@ -1067,14 +1053,12 @@ describe('ping timing races', () => {
       return { value: now }
     })
     on('clock.after', () => new Promise<{ value: void }>(r => { timers.push(() => r({ value: undefined })) }))
-    // Ping B's fork stays out until released, so it is in flight when A resumes.
     let releaseFork = () => {}
     const w = world(on, [warm, warm], { gate: async () => { if (w.forks.length === 1) await new Promise<void>(r => { releaseFork = r }) } })
     await $.session.start(session)
     await $.turn.complete(turn())
     await $.command.run(run('keepwarm', '3h'))
     now += 50 * MIN
-    // Ping A's clock read is held; the extension's own reads go through.
     hold = new Promise<void>(r => { releaseClock = r })
     timers.at(-1)?.()
     await settle()
@@ -1101,7 +1085,6 @@ describe('ping timing races', () => {
     await $.command.run(run('keepwarm', '3h'))
     await clock.advance(50 * MIN)
     await $.command.run(run('keepwarm', '6h'))
-    // A long tool call: the turn's first request lands, and the turn does not complete.
     for await (const c of $.turn.step({ turnId: 'long', index: 0, model: 'claude-fable-5-1', messageCount: 3 })) void c
     release()
     await settle()
@@ -1126,7 +1109,6 @@ describe('retry after a window extension', () => {
     release()
     await settle()
     expect(w.status.at(-1)).toMatch(/API busy, ping retry 1 of 3/)
-    // The extension's one-second timer is gone; only the one-minute retry remains.
     await clock.advance(30 * 1000)
     expect(w.forks.length).toBe(1)
     await clock.advance(30 * 1000)
@@ -1151,7 +1133,6 @@ describe('one timer at a time', () => {
       return { value: now }
     })
     on('clock.after', () => new Promise<{ value: void }>(r => { timers.push(() => r({ value: undefined })) }))
-    // The extension writes its deadline, then arms; holding the next clock read pauses it inside arm().
     let watch = false
     class Store extends Map<string, unknown> {
       override set(key: string, value: unknown) {
@@ -1177,8 +1158,6 @@ describe('one timer at a time', () => {
     releaseClock()
     await extension
     await settle()
-    // Two timers were set since the first ping: the retry's, then the extension's. Fire the extension's at
-    // one second and the retry's at its minute, a beat apart, as the host would; only a live timer may send.
     expect(timers.length - before).toBe(2)
     now += 1000
     timers[before + 1]?.()
@@ -1212,11 +1191,9 @@ describe('a paused ping yields to a newer schedule', () => {
     await $.turn.complete(turn())
     await $.command.run(run('keepwarm', '3h'))
     now += 50 * MIN
-    // Ping A pauses on its clock read.
     holdNext = true
     timers.at(-1)?.()
     await settle()
-    // The extension sets timer B; B pings, gets a 429 and schedules a one-minute retry.
     await $.command.run(run('keepwarm', '6h'))
     now += 1000
     timers.at(-1)?.()
@@ -1255,30 +1232,23 @@ describe('/clear overlapping /keepwarm', () => {
     await $.turn.complete(turn())
     await $.command.run(run('keepwarm', '3h'))
     now += 50 * MIN
-    // Ping A fires and pauses on its clock read.
     const releaseA = holdNextRead()
     timers.at(-1)?.()
     await settle()
-    // /clear stops the old window and pauses on its last clock read.
     const releaseClear = holdNextRead()
     const clearing = $.classic.SessionStart({ source: 'clear' })
     await settle()
-    // /keepwarm arms a new window meanwhile; then /clear finishes.
     await $.command.run(run('keepwarm', '6h'))
     const beforeClearEnds = timers.length
     releaseClear()
     await clearing
     await settle()
-    // /clear cancelled the window's timer in its reset, so it must set a new one: the wake at the deadline,
-    // since the new conversation has no request yet.
     expect(timers.length).toBe(beforeClearEnds + 1)
     expect(waits.at(-1)).toBe(6 * HOUR)
-    // A wakes, finds the schedule changed and a timer in place, and sends nothing.
     releaseA()
     await settle()
     expect(w.forks.length).toBe(0)
     expect(timers.length).toBe(beforeClearEnds + 1)
-    // The first turn of the new conversation starts the pings as usual.
     await $.turn.complete(turn())
     now += 50 * MIN
     timers.at(-1)?.()
@@ -1384,7 +1354,6 @@ describe('/keepwarm off during a rolling turn', () => {
     await $.session.start(session)
     await $.turn.complete(turn())
     await clock.advance(10 * MIN)
-    // The next turn's roll pauses while saving its window; /keepwarm off runs to the end meanwhile.
     holdEveryDelete = true
     const finishing = $.turn.complete(turn())
     await settle()
@@ -1434,7 +1403,6 @@ describe('always, from the PR review', () => {
     const w = world(on, [warm], { store })
     await $.session.start(session)
     await $.turn.complete(turn())
-    // Back after the six-hour window ended; the first request fails for good, with no usage.
     await clock.advance(7 * HOUR)
     const before = w.forks.length
     await $.turn.complete(turn({ usage: undefined }))
@@ -1470,7 +1438,6 @@ describe('always, from the PR review', () => {
     const store = alwaysOn()
     world(on, [], { store })
     await $.session.start(session)
-    // Another session ran /keepwarm off: the shared switch is gone from the store.
     store.delete('always')
     await clock.advance(5 * HOUR)
     await $.turn.complete(turn())
@@ -1494,7 +1461,6 @@ describe('always, from the PR review', () => {
     await $.session.start(session)
     await $.turn.complete(turn())
     now += 10 * MIN
-    // The finishing turn reads the clock once, then the roll reads it again: hold that second read.
     skip = 1
     const finishing = $.turn.complete(turn())
     await settle()
@@ -1590,7 +1556,6 @@ describe('/keepwarm off while a turn is running', () => {
     await $.turn.complete(turn())
     await clock.advance(2 * HOUR)
     await $.prompt.submit(prompt('hi'))
-    // The cold send's request is out when /keepwarm off runs, and its turn finishes after.
     for await (const c of $.turn.step({ turnId: 'comeback', index: 0, model: 'claude-fable-5-1', messageCount: 3 })) void c
     await $.command.run(run('keepwarm', 'off'))
     await $.turn.complete(turn({ usage: usage({ cache_read_input_tokens: 0, cache_creation_input_tokens: 200000 }) }))

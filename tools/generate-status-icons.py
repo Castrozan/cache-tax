@@ -16,9 +16,7 @@ for theme in ("dark", "light"):
     icons[theme] = {}
     for state, color in colors.items():
         svg = original.replace(brand, color)
-        # Three terminal columns are roughly 1.5 times as wide as one row is tall.
         terminal = svg.replace('width="64"', 'width="96"').replace('viewBox="0 0 64 64"', 'viewBox="-16 0 96 64"')
-        # Claude's theme can differ from the terminal background. Edge both sides.
         group = re.search(r"<g .*?</g>", terminal, re.S).group()
         contrast = "#141413" if theme == "dark" else "#faf9f5"
         edge = re.sub(r'stroke="[^"]+"', f'stroke="{contrast}"', group).replace('stroke-width="4"', 'stroke-width="8"')

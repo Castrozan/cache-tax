@@ -14,16 +14,13 @@ const KEY_ALWAYS = 'always'
 
 const LONG_PROMPT_TOKENS = 100000
 
-// $ per million tokens, [cache read, 1h cache write, output], list prices October 2026.
-// More specific families first: a model id takes the first row it matches.
-const PRICES: Array<[string | RegExp, number, number, number]> = [
+const PRICES: Array<[modelFamily: string | RegExp, cacheReadUsdPerMillion: number, hourCacheWriteUsdPerMillion: number, outputUsdPerMillion: number]> = [
   ['fable-5-1', 0.25, 20, 50],
   ['mythos-5-1', 0.25, 20, 50],
   ['fable-5', 1, 20, 50],
   ['mythos-5', 1, 20, 50],
   ['opus-5-5', 0.2, 8, 20],
   ['opus-5', 0.5, 10, 25],
-  // Opus 4 and 4.1 in every spelling (claude-opus-4-1-20250805, claude-opus-4@20250514, the -0 and -1 aliases), never Opus 4.5 and later.
   [/opus-4(?:-[01])?(?:$|[^-\d]|-20\d{6})/, 1.5, 30, 75],
   ['opus-4', 0.5, 10, 25],
   ['sonnet-5-5', 0.1, 4, 10],
@@ -35,8 +32,7 @@ const PRICES: Array<[string | RegExp, number, number, number]> = [
   ['haiku', 0.1, 2, 5],
 ]
 
-// A request whose prompt, cache reads and writes included, is over 100k tokens pays these instead.
-const LONG_PRICES: Array<[string, number, number, number]> = [
+const LONG_PRICES: Array<[modelFamily: string, cacheReadUsdPerMillion: number, hourCacheWriteUsdPerMillion: number, outputUsdPerMillion: number]> = [
   ['haiku-5-5', 0.05, 1, 2.5],
 ]
 
@@ -114,12 +110,10 @@ function warmUsd(s: State): number | null {
   return price ? s.ctx * price[0] / 1e6 : null
 }
 
-/** Everything a fork bills: the cache read, any cache write, uncached input at the base rate (half the 1h write rate), and the output. */
 function pingUsd(u: { input_tokens: number; output_tokens: number; cache_read_input_tokens: number; cache_creation_input_tokens: number }, price: [number, number, number]): number {
   return (u.cache_read_input_tokens * price[0] + u.cache_creation_input_tokens * price[1] + u.input_tokens * price[1] / 2 + u.output_tokens * price[2]) / 1e6
 }
 
-/** The read-only upper bound: pings at the cache-read rate that cost as much as one cold write of the same context. */
 function breakEvenPings(s: State): number | null {
   const price = priceOf(s.lastModel, s.ctx)
   if (!price || s.ctx <= 0) return null
@@ -145,7 +139,6 @@ export type ResumeFields = {
   seconds_since_last_response?: number
 }
 
-/** /clear starts a new conversation in the same process; nothing priced before it still exists. */
 export function resetForClear(s: State) {
   s.ctx = 0
   s.lastRequestAt = 0
@@ -160,7 +153,6 @@ export function resetForClear(s: State) {
   disarm(s)
 }
 
-/** Applies a resumed session's fields to the state. */
 function seedFromResume(s: State, e: ResumeFields, now: number) {
   if (e.source !== 'resume' && e.source !== 'fork') return
   if (typeof e.context_tokens === 'number' && e.context_tokens > 0) s.ctx = e.context_tokens
@@ -189,21 +181,16 @@ function updateStatus($: EngineInterface, s: State, now: number) {
   else $.ui.status(statusText(s, now))
 }
 
-/** Cancels the timer. Every new timer is set right after this, so the tick also says the schedule changed. */
 function disarm(s: State) {
   if (s.pending) s.pending.cancel()
   s.pending = null
   s.tick++
 }
 
-/** Outdates any ping in flight: /clear, a resume, compaction or stop replaced the state it was sent for. Re-arming or extending the window does not, so a ping out at that moment still counts; a main request outdates it through the request clock. */
 function outdate(s: State) {
   s.gen++
 }
 
-// The window and its ping period belong to the session that armed them, so a
-// second session, or one resumed from another transcript, never inherits them
-// and cannot turn them off. The always switch stays global.
 function deadlineKey(s: State): string {
   return `${KEY_DEADLINE}:${s.sid}`
 }
@@ -212,7 +199,6 @@ function everyKey(s: State): string {
   return `${KEY_EVERY}:${s.sid}`
 }
 
-/** Clears this session's own dead window and the bare keys a store written before 2.1.1 still holds. Other sessions' keys are never touched: a read followed by a delete cannot be made atomic against their renewal. */
 async function prune($: EngineInterface, s: State, now: number) {
   for (const key of [KEY_DEADLINE, deadlineKey(s)]) {
     const deadline = await $.store.get(key)
@@ -224,7 +210,6 @@ async function prune($: EngineInterface, s: State, now: number) {
 }
 
 async function stop($: EngineInterface, s: State, why: string | null, forgetAlways = false) {
-  // Set before any await, so a window being opened at the same moment sees the off and does not write itself back.
   if (forgetAlways) {
     s.always = false
     s.offs++
@@ -247,16 +232,12 @@ async function arm($: EngineInterface, s: State) {
   s.retries = 0
   if (!s.deadline) return
   const now = await $.clock.now()
-  // A timer set while the clock was read, such as a retry, is replaced here, never left running beside this one;
-  // from this line to the assignment below nothing awaits.
   disarm(s)
   s.retries = 0
   if (now >= s.deadline) return stop($, s, null)
-  // A cold window still needs expiry cleanup, but must not send a model request.
   const since = replayedSince(s)
   if (since && !s.compacted && !isReplayCold(s, now)) {
     const untilCold = since + TTL_MS - now
-    // Waiting for a turn sends nothing, but wakes when the cache goes cold so the row says so.
     if (s.waitForTurn) s.pending = $.clock.after(Math.min(s.deadline - now, untilCold), () => { void arm($, s) })
     else {
       const delay = Math.min(s.deadline - now, untilCold, Math.max(1000, since + s.every - now))
@@ -273,18 +254,12 @@ async function ping($: EngineInterface, s: State) {
   if (!s.deadline) return
   const tick = s.tick
   const now = await $.clock.now()
-  // A timer set or cancelled while the clock was read (an extension, a retry, a turn) owns the window now;
-  // if that left no timer, a window still open is armed again rather than left without one.
   if (s.tick !== tick) return s.pending || s.inFlight ? undefined : arm($, s)
-  // One fork at a time: the one already out re-arms when it settles. Checked after the await, and set
-  // below with no await in between, so two timers can never both send.
   if (s.inFlight) return
   if (now >= s.deadline) return arm($, s)
   if (isReplayCold(s, now)) return arm($, s)
   if (s.compacted || s.waitForTurn || !s.lastRequestAt) return arm($, s)
-  // A request since this timer was set moved the clock; schedule from it.
   if (now - replayedSince(s) < s.every - 1000) return arm($, s)
-  // A host that slept past a retry's slot must not send it inside the last minute.
   if (s.retries && now >= replayedSince(s) + TTL_MS - MIN_PING_MS) return stop($, s, s.retryReason + afterRetries(s.retries))
   const gen = s.gen
   const sentBehind = s.forkIsBehind
@@ -293,14 +268,11 @@ async function ping($: EngineInterface, s: State) {
   const sent = await $.model.fork({ prompt: PING_PROMPT }).then(reply => ({ reply }), (err: unknown) => ({ err }))
   const at = await $.clock.now()
   s.inFlight = false
-  // Checked after the last await. A stop, /clear, resume or compaction, or a main request that moved the
-  // cache clock, replaced what this fork was sent for: its reply is dropped and the window armed afresh.
   if (gen !== s.gen || s.forkIsBehind !== sentBehind || replayedSince(s) !== sentSince) return s.pending ? undefined : arm($, s)
   if ('err' in sent) return stop($, s, `the ping failed, ${sent.err instanceof Error ? sent.err.message : String(sent.err)}`)
   const reply = sent.reply
   if (reply === null) return stop($, s, 'the engine did not send the ping, either the snapshot was cold or the API call failed')
   if (reply.isAnswered === false) {
-    // A restarted process has no conversation to fork until its first turn; the window waits for one instead of ending.
     if (reply.reason === 'nothing-to-fork') {
       s.waitForTurn = true
       return arm($, s)
@@ -308,13 +280,11 @@ async function ping($: EngineInterface, s: State) {
     const reason = reply.reason === 'api-error' ? `the API call failed${reply.status === null ? '' : ` (${reply.status})`}`
       : reply.reason === 'aborted' ? 'the ping was interrupted'
       : 'the ping returned no text'
-    // A busy or failing API is usually brief; retry while a ping can still land a minute before the cache goes cold.
     if (reply.reason === 'api-error' && (reply.status === null || reply.status === 429 || reply.status >= 500)) {
       const wait = MIN_PING_MS * 2 ** s.retries
       if (s.retries < MAX_RETRIES && at + wait < Math.min(s.deadline, replayedSince(s) + TTL_MS - MIN_PING_MS)) {
         s.retries++
         s.retryReason = reason
-        // Replaces any timer set while the fork was out, such as a window extension's, so only the retry fires.
         disarm(s)
         s.pending = $.clock.after(wait, () => { void ping($, s) })
         updateStatus($, s, at)
@@ -325,7 +295,6 @@ async function ping($: EngineInterface, s: State) {
   }
   const u = reply.usage
   const price = priceOf(s.lastModel, u.input_tokens + u.cache_read_input_tokens + u.cache_creation_input_tokens)
-  // A warm ping reads the prefix and writes only its own message; a write of a tenth of the read or more means the prefix broke.
   const warm = u.cache_read_input_tokens > 0 && u.cache_creation_input_tokens < 0.1 * u.cache_read_input_tokens
   const usd = price ? pingUsd(u, price) : null
   s.last = { at: now, read: u.cache_read_input_tokens, write: u.cache_creation_input_tokens, usd, warm }
@@ -368,8 +337,6 @@ function armedText(s: State, now: number, windowMs: number): string {
   return `keepwarm on for ${fmtDuration(windowMs)}, a ping ${fmtDuration(s.every)} after each idle stretch keeps the cache read, not re-written`
 }
 
-// A /keepwarm off after `offs` was read wins: the window it cancelled is not written back. A caller that awaited
-// before deciding to open a window passes the count it read first.
 async function startWindow($: EngineInterface, s: State, windowMs: number, every: number, offs = s.offs) {
   if (s.offs !== offs) return
   const now = await $.clock.now()
@@ -382,7 +349,6 @@ async function startWindow($: EngineInterface, s: State, windowMs: number, every
   else await $.store.set(everyKey(s), every)
   await $.store.set(deadlineKey(s), deadline)
   if (s.offs !== offs) {
-    // Remove only what this call wrote; a window armed after the off is left alone.
     if ((await $.store.get(deadlineKey(s))) === deadline) {
       await $.store.delete(deadlineKey(s))
       if (!s.deadline) await $.store.delete(everyKey(s))
@@ -451,7 +417,6 @@ export const register: Register = on => {
     s.deadline = typeof saved === 'number' && saved > now ? saved : 0
     s.every = typeof savedEvery === 'number' && savedEvery >= MIN_PING_MS && savedEvery < TTL_MS ? savedEvery : PING_AFTER_MS
     s.always = (await $.store.get(KEY_ALWAYS)) === true
-    // Always means a fresh default window every session, whatever the last one left behind.
     if (s.always) await startWindow($, s, DEFAULT_WINDOW_MS, PING_AFTER_MS)
     const usage = await $.session.usage()
     if (usage.context.tokens) s.ctx = usage.context.tokens
@@ -471,27 +436,21 @@ export const register: Register = on => {
     return r
   })
 
-  // Resume fields seed the clock and the context before any turn of the resumed session has run.
   on('classic.SessionStart', async ($, e, next) => {
     const r = await next(e)
-    // A resumed or cleared conversation is not the one a ping in flight was sent for.
     outdate(s)
     if (e.source === 'clear') {
       await stop($, s, null)
       s.stopped = null
       resetForClear(s)
       s.sid = await $.session.id()
-      // No session.start fires after /clear, so this is where always arms the new conversation.
       if (s.always) await startWindow($, s, DEFAULT_WINDOW_MS, PING_AFTER_MS)
-      // A window armed while this handler awaited lost its timer to resetForClear; arm it again.
       else if (s.deadline) await arm($, s)
       else updateStatus($, s, await $.clock.now())
       return r
     }
     seedFromResume(s, e, await $.clock.now())
-    // The resume payload may omit the model; without it the card cannot price the cold write.
     if (!s.lastModel) s.lastModel = await $.session.model()
-    // The seeded clock decides whether a restored or always window pings before the first turn: never when it is cold.
     await arm($, s)
     return r
   })
@@ -519,11 +478,9 @@ export const register: Register = on => {
     if (words[0] !== 'status') {
       const window = parseDuration(words[0])
       if (!window) return { text: 'keepwarm takes a window such as 6h or 90m, or always, off, or status' }
-      // "every 2m" is a testing knob and lasts only for the window it was given with.
       let every = PING_AFTER_MS
       if (words[1] === 'every') {
         const period = parseDuration(words[2] ?? '')
-        // A period of the cache's whole hour or more would fire only once the cache is already cold.
         if (period == null || period < MIN_PING_MS || period >= TTL_MS) return { text: 'every takes a period from 1m to 59m' }
         every = period
       }
@@ -536,7 +493,6 @@ export const register: Register = on => {
 
   on('command.run', { command: 'cache-tax' }, async $ => ({ text: card(s, await $.clock.now()) }))
 
-  // The message that pays. Only its first character is read.
   on('prompt.submit', async ($, e, next) => {
     if (e.origin.kind === 'plugin') return next(e)
     if (typeof e.text !== 'string' || e.text.trimStart().startsWith('/')) return next(e)
@@ -548,14 +504,12 @@ export const register: Register = on => {
     const opensTurnOnFinishedTurns = !e.agentId && e.index === 0 && !s.forkIsBehind
     let requestedAt = 0
     if (!e.agentId) {
-      // The off count when the turn's first request went out: an off after it wins over what the turn opens.
       if (e.index === 0) s.turnOffs = s.offs
       requestedAt = await $.clock.now()
       if (opensTurnOnFinishedTurns) s.forkTouchedAt = !s.lastRequestAt || s.compacted || isCold(s, requestedAt) ? 0 : s.lastRequestAt
       s.lastRequestAt = requestedAt
     }
     const r = yield* next(e)
-    // Each request's write is priced at its own prompt length's tier (Haiku 5.5 changes price at 100k), not the turn's sum.
     const u = r.usage
     if (opensTurnOnFinishedTurns && s.forkTouchedAt && u && u.cache_read_input_tokens > u.cache_creation_input_tokens) s.forkTouchedAt = requestedAt
     if (!e.agentId && u) {
@@ -569,8 +523,6 @@ export const register: Register = on => {
   on('turn.complete', async ($, e, next) => {
     const r = await next(e)
     if (e.agentId) return r
-    // An off at any point in this turn wins over every window the turn would open; a host that raised no
-    // step falls back to the count at completion.
     const offs = s.turnOffs ?? s.offs
     const sentRequest = s.turnOffs !== null || Boolean(e.usage)
     s.turnOffs = null
@@ -580,17 +532,10 @@ export const register: Register = on => {
       s.forkTouchedAt = 0
     }
     const now = await $.clock.now()
-    // A sleeping host may deliver this turn before the expired window's timer.
     if (s.deadline && now >= s.deadline) await stop($, s, null)
-    // turn.step stamps the exact request time; when no step of this turn did, the turn's end is the floor.
-    // A turn aborted before it sent anything touched no cache, so it leaves the clock alone.
     if ((e.usage || !e.isAborted) && now - s.lastRequestAt > e.durationMs) s.lastRequestAt = now
     s.compacted = false
     s.waitForTurn = false
-    // Always covers any break up to six hours after a turn that reached the cache (a turn that failed before any
-    // response touched nothing, and its cache may be cold): a window of at least six hours at the default period,
-    // which brings back a stopped window and replaces a shorter one or a testing period. Another session's
-    // /keepwarm off or /keepwarm always changes the shared switch, so every such turn reads it.
     if (e.usage) {
       const shared = (await $.store.get(KEY_ALWAYS)) === true
       if (s.offs === offs) s.always = shared
@@ -600,15 +545,11 @@ export const register: Register = on => {
     if (u) {
       if (u.model) s.lastModel = u.model
       const prev = s.ctx
-      // A turn's usage is its responses summed, so a ten-step turn reports ten
-      // reads of the context. The live window is the engine's figure; the sum
-      // is only the fallback for a host that reports no tokens.
       const write = u.cache_creation_input_tokens
       const live = (await $.session.usage()).context.tokens
       s.ctx = live && live > 0 ? live : u.input_tokens + u.cache_read_input_tokens + write
       const full = prev > 20000 && write >= 0.5 * prev
       if (full || s.coldWritePending) {
-        // Priced per request when the steps reported usage; otherwise at the tier of the context the comeback re-sent.
         const price = priceOf(s.lastModel, prev || s.ctx)
         const usd = s.stepWrites?.priced ? s.stepWrites.usd : price ? write * price[1] / 1e6 : null
         s.misses.push({ at: now, tokens: write, usd })
